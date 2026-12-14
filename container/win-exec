@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+// Uso: win-exec <script.ps1> [timeout_segundos]
+// Envia o script para a pasta compartilhada e espera o resultado do vigia no Windows.
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const ROOT = process.env.DSH_PONTE_ROOT || '/root/Ambiente/entregas';
+const CMD = path.join(ROOT, 'comandos');
+const RES = path.join(ROOT, 'resultados');
+const DONE = path.join(ROOT, 'executados');
+const scriptPath = process.argv[2];
+const timeout = Number(process.argv[3] || 600);
+
+if (!scriptPath) {
+  console.error('uso: win-exec <script.ps1> [timeout_segundos]');
+  process.exit(2);
+}
+if (!fs.existsSync(scriptPath)) {
+  console.error(`nao encontrei ${scriptPath}`);
+  process.exit(2);
+}
+const body = fs.readFileSync(scriptPath, 'utf8');
+fs.mkdirSync(CMD, { recursive: true });
+fs.mkdirSync(RES, { recursive: true });
+fs.mkdirSync(DONE, { recursive: true });
+
+const status = path.join(ROOT, 'PONTE-STATUS.txt');
+if (!fs.existsSync(status)) {
+  console.error('AVISO: PONTE-STATUS.txt nao existe; a dsh-ponte parece parada. Rode: podman start dsh-ponte');
+} else {
+  const age = Date.now() - fs.statSync(status).mtimeMs;
+  if (age > 120000) console.error(`AVISO: PONTE-STATUS.txt tem ${Math.round(age / 1000)}s; a dsh-ponte pode estar parada.`);
+}
+
+const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+const file = path.join(CMD, `${id}.ps1`);
+const tmp = path.join(CMD, `.${id}.ps1.tmp`);
+const content = `# DSH-WIN-EXEC ${id}\n# origem: ${scriptPath}\n# criado: ${new Date().toISOString()}\n${body}\n`;
+fs.writeFileSync(tmp, content, { mode: 0o600 });
+fs.renameSync(tmp, file);
+console.log(`comando ${id} enviado; aguardando resultado...`);
+
+const resultFile = path.join(RES, `${id}.json`);
+const deadline = Date.now() + timeout * 1000;
+while (Date.now() < deadline) {
+  if (fs.existsSync(resultFile)) {
+    const raw = fs.readFileSync(resultFile, 'utf8').replace(/^\uFEFF/, '');
+    const result = JSON.parse(raw);
+    console.log(`id: ${id}`);
+    console.log(`exit: ${result.exit}${result.timeout ? ' (timeout)' : ''}`);
+    console.log(`inicio: ${result.started}`);
+    console.log(`fim: ${result.finished}`);
+    if (result.stdout) {
+      console.log('--- stdout ---');
+      console.log(String(result.stdout).trimEnd());
+    }
+    if (result.stderr) {
+      console.log('--- stderr ---');
+      console.log(String(result.stderr).trimEnd());
+    }
+    const code = Number.isInteger(result.exit) && result.exit >= 0 && result.exit <= 255 ? result.exit : 1;
+    process.exit(code);
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+}
+console.error(`FALHOU: sem resultado para ${id} em ${timeout}s. Veja dsh-watch.log no Windows.`);
+process.exit(1);
