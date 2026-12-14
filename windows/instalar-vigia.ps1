@@ -9,6 +9,7 @@ $config = Join-Path $root 'dsh-watch-admin.config.json'
 if (-not (Test-Path $watchUser)) { throw "Nao encontrei $watchUser. A ponte copiou os arquivos?" }
 if (-not (Test-Path $watchAdmin)) { throw "Nao encontrei $watchAdmin. A ponte copiou os arquivos?" }
 if (-not (Test-Path $config)) { throw "Nao encontrei $config. A ponte copiou os arquivos?" }
+icacls $config /inheritance:r /grant "$env:USERNAME:F" /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" | Out-Null
 $userAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$watchUser`""
 $userTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $userPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
