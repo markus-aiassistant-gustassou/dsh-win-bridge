@@ -10,21 +10,13 @@ Windows:   C:\Users\<seu-usuario>\DSH
 
 ## Como funciona
 
-O vigia tem duas partes:
+1. O agente grava um `.ps1` em `comandos\`.
+2. A tarefa **DSH - vigia usuario** executa o arquivo como administrador.
+3. A saída vira `resultados\<id>.json`.
+4. O agente lê o resultado e continua.
 
-- **DSH - vigia usuario**: roda como você, sem privilégio de administrador, e
-  executa `comandos\*.ps1`.
-- **DSH - vigia admin**: roda elevado e só executa `comandos-admin\*.ps1` se
-  houver uma aprovação sua registrada no chat.
-
-1. O agente grava um `.ps1`.
-2. No caso administrativo, o DSH mostra o pedido de aprovação no chat.
-3. Se você aprovar, o vigia admin confere a aprovação e executa.
-4. A saída vira `resultados\<id>.json`.
-5. O agente lê o resultado e continua.
-
-A aprovação vale para um pedido específico. Rejeição, expiração e falta de
-aprovação vão para `rejeitados` e não executam nada.
+O vigia roda no logon, escondido, com privilégio máximo. Nao ha aprovacao por
+comando: o acesso e total, como voce pediu.
 
 ## Instalação
 
@@ -45,10 +37,9 @@ Precisam aparecer `dsh-watch.ps1`, `instalar-vigia.bat` e `instalar-vigia.ps1`.
 3. Clique com o botão direito em `instalar-vigia.bat` e escolha
    **Executar como administrador**. Aceite o aviso do Windows.
 
-O instalador cria as tarefas **DSH - vigia usuario** e **DSH - vigia admin**,
-inicia as duas e mostra o estado. O log do vigia comum fica em
-`C:\Users\<seu-usuario>\DSH\dsh-watch.log` e o do administrativo em
-`dsh-watch-admin.log`.
+O instalador cria a tarefa **DSH - vigia usuario** com privilégio máximo,
+inicia e mostra o estado. O log fica em
+`C:\Users\<seu-usuario>\DSH\dsh-watch.log`.
 
 ## Como testar
 
@@ -71,13 +62,11 @@ O próximo logon não inicia de novo se a tarefa tiver sido removida.
 
 ## Segurança
 
-O vigia admin só executa comando administrativo depois de uma aprovação sua no
-chat. O agente não consegue aprovar sozinho: o registro vem do serviço de
-aprovação do DSH. O log registra o pedido, a decisão e a saída.
+O vigia roda como administrador e executa qualquer comando que o agente colocar
+em `comandos`. Não há aprovação por comando. O log registra o que foi executado.
 
-O limite: o agente tem root no container e pode alterar o plugin ou a sessão.
-A barreira impede comando administrativo sem o seu clique, mas não é uma
-barreira criptográfica contra um agente comprometido.
+O limite: o agente tem root no container e o vigia tem privilégio máximo no
+Windows. Use o `desinstalar-vigia.bat` quando não quiser mais esse acesso.
 
 ## Se não funcionar
 
