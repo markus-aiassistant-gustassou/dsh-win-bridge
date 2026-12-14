@@ -86,19 +86,32 @@ while (-not (Test-Path $stop)) {
     continue
   }
   Log "aprovado $id; executando"
-  $stdout = Join-Path $out "$id.stdout.txt"
-  $stderr = Join-Path $out "$id.stderr.txt"
   try {
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$f.FullName) -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
-    $finished = $p.WaitForExit(600000)
+    # System.Diagnostics.Process garante ExitCode. Start-Process -PassThru com
+    # redirecionamento pode deixar ExitCode nulo apos WaitForExit(int).
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $f.FullName + '"'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $finished = $proc.WaitForExit(600000)
     $timedOut = -not $finished
-    if ($timedOut) { try { $p.Kill() } catch {} }
-    $exit = if ($finished -and $null -ne $p.ExitCode) { $p.ExitCode } elseif ($timedOut) { -1 } else { 0 }
-    Start-Sleep -Milliseconds 200
-    $outText = if (Test-Path $stdout) { Get-Content -LiteralPath $stdout -Raw -ErrorAction SilentlyContinue } else { '' }
-    $errText = if (Test-Path $stderr) { Get-Content -LiteralPath $stderr -Raw -ErrorAction SilentlyContinue } else { '' }
+    if ($timedOut) { try { $proc.Kill() } catch {} }
+    if ($proc.HasExited) { try { $proc.WaitForExit() } catch {} }
+    $outText = ''
+    $errText = ''
+    try { if ($outTask.Wait(5000)) { $outText = $outTask.Result } } catch {}
+    try { if ($errTask.Wait(5000)) { $errText = $errTask.Result } } catch {}
     if ($null -eq $outText) { $outText = '' }
     if ($null -eq $errText) { $errText = '' }
+    $exit = if ($proc.HasExited) { [int]$proc.ExitCode } else { -1 }
     $verb = if ($timedOut) { 'timeout' } else { 'ok' }
     $r = [ordered]@{
       id = $id
@@ -110,7 +123,6 @@ while (-not (Test-Path $stop)) {
       stderr = [string]$errText
     } | ConvertTo-Json -Depth 5
     [System.IO.File]::WriteAllText((Join-Path $out "$id.json"), $r, (New-Object System.Text.UTF8Encoding($false)))
-    Remove-Item -LiteralPath $stdout,$stderr -Force -ErrorAction SilentlyContinue
     Move-Item -LiteralPath $f.FullName -Destination (Join-Path $done $f.Name) -Force -ErrorAction SilentlyContinue
     Log "terminado $id exit=$exit $verb"
   } catch {

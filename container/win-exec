@@ -25,12 +25,21 @@ fs.mkdirSync(CMD, { recursive: true });
 fs.mkdirSync(RES, { recursive: true });
 fs.mkdirSync(DONE, { recursive: true });
 
-const status = path.join(ROOT, 'PONTE-STATUS.txt');
-if (!fs.existsSync(status)) {
-  console.error('AVISO: PONTE-STATUS.txt nao existe; a dsh-ponte parece parada. Rode: podman start dsh-ponte');
-} else {
-  const age = Date.now() - fs.statSync(status).mtimeMs;
-  if (age > 120000) console.error(`AVISO: PONTE-STATUS.txt tem ${Math.round(age / 1000)}s; a dsh-ponte pode estar parada.`);
+// A ponte nao mantem PONTE-STATUS.txt. So avisa quando nenhum resultados/*.json
+// foi escrito nas ultimas 6 horas, para nao gritar com a ponte saudavel.
+function mtimeMaisRecente(dir) {
+  try {
+    const tempos = fs.readdirSync(dir).map((n) => {
+      try { return fs.statSync(path.join(dir, n)).mtimeMs; } catch { return 0; }
+    });
+    return tempos.length ? Math.max(...tempos) : 0;
+  } catch { return 0; }
+}
+const recente = mtimeMaisRecente(RES);
+if (!recente) {
+  console.error('AVISO: nenhum resultado da ponte encontrado; confira a dsh-ponte no Windows.');
+} else if (Date.now() - recente > 6 * 3600 * 1000) {
+  console.error(`AVISO: a ponte esta sem sinal ha ${Math.round((Date.now() - recente) / 60000)} min.`);
 }
 
 const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
