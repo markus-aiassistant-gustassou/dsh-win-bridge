@@ -18,7 +18,26 @@ function Log($m) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal -ArgumentList $identity
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-Log "=== vigia iniciado; versao=2 usuario=$env:USERNAME admin=$isAdmin ==="
+# Lista de bloqueio: comandos irreversiveis ou que derrubam a maquina.
+# A trava reduz acidente e injecao simples; nao substitui revisao humana.
+$bloqueios = @(
+  '(?i)\bFormat-Volume\b',
+  '(?i)\bClear-Disk\b',
+  '(?i)\bInitialize-Disk\b',
+  '(?i)\bRemove-Partition\b',
+  '(?i)\bdiskpart\b',
+  '(?i)\bvssadmin\s+delete\s+shadows\b',
+  '(?i)\bwevtutil\s+cl\b',
+  '(?i)\bClear-EventLog\b',
+  '(?i)\bStop-Computer\b',
+  '(?i)\bRestart-Computer\b',
+  '(?i)\bshutdown\s+[-/][a-z]',
+  '(?i)\bSet-MpPreference\b.*\bDisable',
+  '(?i)\bAdd-MpPreference\b.*\bExclusion',
+  '(?i)\bRemove-LocalUser\b',
+  '(?i)\bnet\s+user\s+\S+\s+/delete\b'
+)
+Log "=== vigia iniciado; versao=3 usuario=$env:USERNAME admin=$isAdmin ==="
 Log "pasta=$root"
 while (-not (Test-Path $stop)) {
   $f = Get-ChildItem -LiteralPath $in -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -First 1
@@ -40,6 +59,27 @@ while (-not (Test-Path $stop)) {
   Start-Sleep -Milliseconds 800
   $s2 = (Get-Item -LiteralPath $f.FullName).Length
   if ($s1 -ne $s2) { continue }
+  $texto = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+  $motivo = $null
+  foreach ($b in $bloqueios) {
+    if ($texto -match $b) { $motivo = $b; break }
+  }
+  if ($motivo) {
+    Log "BLOQUEADO $id motivo=$motivo"
+    $aviso = "BLOQUEADO pela lista de comandos destrutivos ($motivo). Reformule sem esse trecho ou peca autorizacao ao dono deste computador."
+    $bloqueado = [ordered]@{
+      id = $id
+      exit = 126
+      timeout = $false
+      started = (Get-Date).ToString('o')
+      finished = (Get-Date).ToString('o')
+      stdout = ''
+      stderr = $aviso
+    } | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText((Join-Path $out "$id.json"), $bloqueado, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $f.FullName -Destination (Join-Path $done $f.Name) -Force -ErrorAction SilentlyContinue
+    continue
+  }
   Log "executando $id ($($f.Name), $($s2) bytes)"
   $started = (Get-Date).ToString('o')
   try {
