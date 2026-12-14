@@ -1,0 +1,5 @@
+{
+  "proxyUrl": "http://127.0.0.1:3080",
+  "proxyUser": "<usuario-do-proxy>",
+  "proxyPassword": "<senha-do-proxy>"
+}
