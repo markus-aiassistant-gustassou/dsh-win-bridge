@@ -1,19 +1,90 @@
 #!/usr/bin/env node
-// Uso: win-exec <script.ps1> [timeout_segundos]
+// Uso: win-exec <script.ps1> [timeout_segundos] [--tela]
+//      win-exec --cancel <id>
 // Envia o script para a pasta compartilhada e espera o resultado do vigia no Windows.
+// --tela marca o comando como exclusivo (testes de tela nao se atropelam).
+// No prazo ou no sinal, pede o cancelamento (SSH direto, ou a pasta se o SSH falhar).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 
 const ROOT = process.env.DSH_PONTE_ROOT || '/root/Ambiente/entregas';
 const CMD = path.join(ROOT, 'comandos');
 const RES = path.join(ROOT, 'resultados');
-const DONE = path.join(ROOT, 'executados');
-const scriptPath = process.argv[2];
-const timeout = Number(process.argv[3] || 600);
+const CANCEL = path.join(ROOT, 'cancelar');
 
-if (!scriptPath) {
-  console.error('uso: win-exec <script.ps1> [timeout_segundos]');
+// Configuracao do SSH direto (a mesma do win-ssh), so para cancelar na hora.
+const CONFIG_PATH = process.env.DSH_WIN_CONFIG || '/root/.config/dsh-win/ponte.json';
+let fileCfg = {};
+try { fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+const SSH_HOST = process.env.DSH_WIN_HOST || fileCfg.host || '';
+const SSH_PORT = String(process.env.DSH_WIN_PORT || fileCfg.port || '2222');
+const SSH_USER = process.env.DSH_WIN_USER || fileCfg.user || '';
+const SSH_KEY = process.env.DSH_WIN_KEY || fileCfg.key || '';
+
+const argv = process.argv.slice(2);
+function uso() {
+  console.error('uso: win-exec <script.ps1> [timeout_segundos] [--tela]');
+  console.error('     win-exec --cancel <id>');
+  process.exit(2);
+}
+function dormir(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+// Cancelamento por SSH: grava cancelar\<id>.txt no Windows e confere o registro
+// em DSH-trabalho\rodando. Retorna 'entregue', 'nao-rodando' ou null (usar a pasta).
+function tentarCancelSsh(id, motivo) {
+  if (!SSH_HOST || !SSH_USER || SSH_HOST === 'SEU-IP-TAILSCALE') return null;
+  const script = `$d=Join-Path $env:USERPROFILE 'DSH\\cancelar'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Set-Content -LiteralPath (Join-Path $d '${id}.txt') -Value '${motivo}' -Encoding ascii; if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'DSH-trabalho\\rodando\\${id}.json')) { exit 0 } else { exit 3 }`;
+  const opts = ['-p', SSH_PORT, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new'];
+  if (SSH_KEY) opts.push('-i', SSH_KEY);
+  const r = spawnSync('ssh', [...opts, `${SSH_USER}@${SSH_HOST}`, `powershell -NoProfile -Command "${script}"`],
+    { encoding: 'utf8', timeout: 12000 });
+  if (r.error) return null;
+  if (r.status === 0) return 'entregue';
+  if (r.status === 3) return 'nao-rodando';
+  return null;
+}
+
+function escreverCancelPonte(id, motivo) {
+  fs.mkdirSync(CANCEL, { recursive: true });
+  const tmp = path.join(CANCEL, `.${id}.txt.tmp`);
+  const file = path.join(CANCEL, `${id}.txt`);
+  fs.writeFileSync(tmp, `${motivo}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+// Devolve 'entregue' (SSH ou pasta), ou 'nao-rodando' quando o SSH confirma.
+function enviarCancelamento(id, motivo) {
+  const viaSsh = tentarCancelSsh(id, motivo);
+  if (viaSsh === 'entregue' || viaSsh === 'nao-rodando') return viaSsh;
+  escreverCancelPonte(id, motivo);
+  return 'entregue';
+}
+
+if (argv[0] === '--cancel') {
+  const id = argv[1];
+  const motivo = argv[2] || 'cancelar';
+  if (!id || !/^[0-9a-f]{12}$/.test(id)) uso();
+  if (motivo !== 'cancelar' && motivo !== 'timeout') uso();
+  const r = enviarCancelamento(id, motivo);
+  if (r === 'nao-rodando') {
+    console.error(`comando ${id} nao esta rodando`);
+    process.exit(3);
+  }
+  console.log(`cancelamento entregue para ${id}`);
+  process.exit(0);
+}
+
+const scriptPath = argv.find((a) => a !== '--tela' && !/^\d+$/.test(a));
+const tela = argv.includes('--tela');
+let timeout = 600;
+for (const a of argv) {
+  if (/^\d+$/.test(a)) timeout = Number(a);
+}
+if (!scriptPath || scriptPath.startsWith('--')) uso();
+if (!Number.isInteger(timeout) || timeout <= 0) {
+  console.error('timeout deve ser um numero inteiro de segundos maior que zero.');
   process.exit(2);
 }
 if (!fs.existsSync(scriptPath)) {
@@ -23,7 +94,6 @@ if (!fs.existsSync(scriptPath)) {
 const body = fs.readFileSync(scriptPath, 'utf8');
 fs.mkdirSync(CMD, { recursive: true });
 fs.mkdirSync(RES, { recursive: true });
-fs.mkdirSync(DONE, { recursive: true });
 
 // A ponte nao mantem PONTE-STATUS.txt. So avisa quando nenhum resultados/*.json
 // foi escrito nas ultimas 6 horas, para nao gritar com a ponte saudavel.
@@ -45,33 +115,74 @@ if (!recente) {
 const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
 const file = path.join(CMD, `${id}.ps1`);
 const tmp = path.join(CMD, `.${id}.ps1.tmp`);
-const content = `# DSH-WIN-EXEC ${id}\n# origem: ${scriptPath}\n# criado: ${new Date().toISOString()}\n${body}\n`;
+// Folga de 30 s no prazo do vigia: o pedido de cancelamento por timeout chega antes.
+const linhas = [
+  `# DSH-WIN-EXEC ${id}`,
+  `# origem: ${scriptPath}`,
+  `# criado: ${new Date().toISOString()}`,
+  `# DSH-TIMEOUT ${timeout + 30}`,
+];
+if (tela) linhas.push('# DSH-EXCLUSIVE 1');
+// BOM UTF-8: o PowerShell 5.1 le .ps1 sem BOM como ANSI e altera acentos.
+const content = `\uFEFF${linhas.join('\n')}\n${body}\n`;
 fs.writeFileSync(tmp, content, { mode: 0o600 });
 fs.renameSync(tmp, file);
 console.log(`comando ${id} enviado; aguardando resultado...`);
 
-const resultFile = path.join(RES, `${id}.json`);
-const deadline = Date.now() + timeout * 1000;
-while (Date.now() < deadline) {
-  if (fs.existsSync(resultFile)) {
-    const raw = fs.readFileSync(resultFile, 'utf8').replace(/^\uFEFF/, '');
-    const result = JSON.parse(raw);
-    console.log(`id: ${id}`);
-    console.log(`exit: ${result.exit}${result.timeout ? ' (timeout)' : ''}`);
-    console.log(`inicio: ${result.started}`);
-    console.log(`fim: ${result.finished}`);
-    if (result.stdout) {
-      console.log('--- stdout ---');
-      console.log(String(result.stdout).trimEnd());
-    }
-    if (result.stderr) {
-      console.log('--- stderr ---');
-      console.log(String(result.stderr).trimEnd());
-    }
-    const code = Number.isInteger(result.exit) && result.exit >= 0 && result.exit <= 255 ? result.exit : 1;
-    process.exit(code);
-  }
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+let encerrando = false;
+function aoSinal() {
+  if (encerrando) return;
+  encerrando = true;
+  console.error(`sinal recebido; cancelando ${id}...`);
+  try { enviarCancelamento(id, 'cancelar'); } catch {}
+  process.exit(130);
 }
-console.error(`FALHOU: sem resultado para ${id} em ${timeout}s. Veja dsh-watch.log no Windows.`);
-process.exit(1);
+process.on('SIGINT', aoSinal);
+process.on('SIGTERM', aoSinal);
+
+function imprimirResultado(result) {
+  console.log(`id: ${id}`);
+  console.log(`exit: ${result.exit}${result.timeout ? ' (timeout)' : ''}`);
+  if (result.cancelled) console.log('cancelado: sim');
+  console.log(`inicio: ${result.started}`);
+  console.log(`fim: ${result.finished}`);
+  if (result.stdout) {
+    console.log('--- stdout ---');
+    console.log(String(result.stdout).trimEnd());
+  }
+  if (result.stderr) {
+    console.log('--- stderr ---');
+    console.log(String(result.stderr).trimEnd());
+  }
+  return Number.isInteger(result.exit) && result.exit >= 0 && result.exit <= 255 ? result.exit : 1;
+}
+
+(async () => {
+  const resultFile = path.join(RES, `${id}.json`);
+  const deadline = Date.now() + timeout * 1000;
+  let fimEspera = deadline;
+  let cancelTimeoutEnviado = false;
+  while (true) {
+    if (fs.existsSync(resultFile)) {
+      try {
+        const raw = fs.readFileSync(resultFile, 'utf8').replace(/^\uFEFF/, '');
+        const result = JSON.parse(raw);
+        process.exit(imprimirResultado(result));
+      } catch {
+        // Resultado ainda sendo copiado: tenta de novo na proxima rodada.
+      }
+    }
+    const agora = Date.now();
+    if (!cancelTimeoutEnviado && agora >= deadline) {
+      cancelTimeoutEnviado = true;
+      fimEspera = agora + 15000;
+      console.error(`tempo de ${timeout}s esgotado; cancelando ${id}...`);
+      try { enviarCancelamento(id, 'timeout'); } catch {}
+    }
+    if (agora >= fimEspera) {
+      console.error(`FALHOU: sem resultado para ${id} em ${timeout}s. Veja dsh-watch.log no Windows.`);
+      process.exit(cancelTimeoutEnviado ? 124 : 1);
+    }
+    await dormir(200);
+  }
+})();

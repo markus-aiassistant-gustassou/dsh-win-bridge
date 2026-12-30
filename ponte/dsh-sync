@@ -1,0 +1,396 @@
+#!/bin/bash
+# Ponte de arquivos entre o DSH e uma pasta do Windows montada em /win.
+#
+# O que faz a cada rodada:
+#   1. compara as duas pastas e copia para um lado todo arquivo que so existe no outro;
+#   2. se um arquivo existia dos dois lados e sumiu de um deles, apaga tambem do outro
+#      (a copia apagada vai para uma lixeira, nunca some de vez).
+#
+# Regras de seguranca:
+#   - arquivo que existe dos dois lados com conteudo diferente nunca e sobrescrito,
+#     so aparece um aviso no log;
+#   - se uma rodada fosse apagar muita coisa de uma vez (sinal de pasta vazia por
+#     falha de montagem), ela e cancelada e o log avisa;
+#   - a primeira rodada depois de instalar ou reinstalar so registra o que existe,
+#     nunca apaga nada.
+#
+# Variaveis:
+#   DSH_SYNC_DIR      pasta do Windows montada no container (padrao /win)
+#   DSH_SRC_DIR       pasta de entregas dentro do DSH (padrao /root/Ambiente/entregas)
+#   DSH_SYNC_EVERY    segundos entre rodadas (padrao 5)
+#   DSH_SYNC_HOT_EVERY segundos entre rodadas so das pastas de comando (padrao 0,5)
+#   DSH_SYNC_DELETE   1 reflete apagamentos, 0 nunca apaga (padrao 1)
+#   DSH_SYNC_LIMITE   quantos apagamentos numa rodada antes de desconfiar (padrao 20)
+#   DSH_SYNC_FORCE    1 ignora a trava de apagao em massa (padrao 0)
+#   DSH_SYNC_ONCE     1 faz uma rodada so e sai (util para testar)
+#   DSH_SYNC_STATE    pasta do arquivo de estado (padrao no volume dsh-root)
+
+set -u
+
+# O container pode nao ter fuso configurado, e o recibo sairia em UTC.
+# Fixa o fuso de Sao Paulo para as datas do log e do recibo baterem com o
+# seu relogio (UTC-3, sem horario de verao desde 2019).
+export TZ="${TZ:-America/Sao_Paulo}"
+
+SRC="${DSH_SRC_DIR:-/root/Ambiente/entregas}"
+DST="${DSH_SYNC_DIR:-/win}"
+EVERY="${DSH_SYNC_EVERY:-5}"
+APAGAR="${DSH_SYNC_DELETE:-1}"
+LIMITE_APAGAO="${DSH_SYNC_LIMITE:-20}"
+FORCAR="${DSH_SYNC_FORCE:-0}"
+UMA_VEZ="${DSH_SYNC_ONCE:-0}"
+HOT_EVERY="${DSH_SYNC_HOT_EVERY:-0.5}"
+case "$HOT_EVERY" in ''|*[!0-9.]*|0|0.0*) HOT_EVERY=0.5 ;; esac
+HOT_DIRS=(comandos cancelar resultados executados)
+STATUS="$DST/PONTE-STATUS.txt"
+LIXEIRA_DST="$DST/_apagados"
+
+# Estado e lixeira ficam no volume dsh-root quando ele existe, para sobreviver
+# a recriar o container. Fora dele, caem em /tmp (modo de teste).
+if [ -n "${DSH_SYNC_STATE:-}" ]; then
+  ESTADO="$DSH_SYNC_STATE"
+elif [ -d /dsh-root ]; then
+  ESTADO="/dsh-root/.ponte-estado"
+else
+  ESTADO="/tmp/ponte-estado"
+fi
+if [ -n "${DSH_SYNC_TRASH:-}" ]; then
+  LIXEIRA_SRC="$DSH_SYNC_TRASH"
+elif [ -d /dsh-root ]; then
+  LIXEIRA_SRC="/dsh-root/.ponte-lixeira"
+else
+  LIXEIRA_SRC="/tmp/ponte-lixeira"
+fi
+ARQUIVO_ESTADO="$ESTADO/conhecidos"
+# Ultima verificacao de conteudo de cada arquivo compartilhado (cache).
+ARQUIVO_IGUAIS="$ESTADO/iguais"
+
+# Trava de seguranca: se uma pasta estiver dentro da outra, a copia se
+# realimentaria sem parar. Melhor recusar do que encher o disco.
+caso_src="$(readlink -f "$SRC" 2>/dev/null || echo "$SRC")"
+caso_dst="$(readlink -f "$DST" 2>/dev/null || echo "$DST")"
+case "$caso_dst/" in
+  "$caso_src"/*)
+    echo "[sync] ERRO: a pasta de destino esta dentro da origem ($caso_dst dentro de $caso_src)." >&2
+    exit 2
+    ;;
+esac
+case "$caso_src/" in
+  "$caso_dst"/*)
+    echo "[sync] ERRO: a pasta de origem esta dentro do destino ($caso_src dentro de $caso_dst)." >&2
+    exit 2
+    ;;
+esac
+
+mkdir -p "$SRC" "$ESTADO" 2>/dev/null || true
+
+echo "[sync] $(date '+%F %T') ponte ativa: $SRC <-> $DST (a cada ${EVERY}s)"
+[ "$APAGAR" = "1" ] && echo "[sync] apagamentos: ligados (o apagado vai para a lixeira)" \
+                    || echo "[sync] apagamentos: desligados"
+echo "[sync] pastas rapidas (comandos cancelar resultados executados) a cada ${HOT_EVERY}s; varredura completa a cada ${EVERY}s"
+
+# Se a pasta do Windows nao estiver montada de verdade, espera em vez de morrer.
+# A checagem le a tabela de montagens do container: se a pasta de destino cair
+# na camada overlay do container, ela seria local e sumiria junto com o
+# container. So aceitamos destino que esteja num volume ou montagem de verdade.
+esta_montado() {
+  [ -d "$DST" ] || return 1
+  awk -v d="$DST" '
+    {
+      ponto=$5; tipo=""
+      for (i=7;i<=NF;i++) if ($i=="-") { tipo=$(i+1); break }
+      if (d==ponto || index(d "/", ponto "/")==1) {
+        if (length(ponto) > melhor) { melhor=length(ponto); escolhido=tipo }
+      }
+    }
+    END {
+      if (escolhido=="") exit 1
+      exit (escolhido=="overlay" ? 1 : 0)
+    }' /proc/self/mountinfo 2>/dev/null
+}
+
+while ! esta_montado; do
+  echo "[sync] AVISO: $DST nao aponta para uma montagem real (provavelmente a pasta do Windows nao apareceu). Tentando de novo em 30s." >&2
+  sleep 30
+done
+
+precisa_avisar() {
+  # evita repetir o mesmo aviso a cada rodada: guarda a chave ate o conteudo mudar
+  local chave="$1"
+  if grep -qxF "$chave" "$ESTADO/avisos" 2>/dev/null; then
+    return 1
+  fi
+  printf '%s\n' "$chave" >> "$ESTADO/avisos"
+  return 0
+}
+
+# Alguns sistemas de arquivos (o compartilhamento do Windows e um deles) recusam
+# preservar dono ou data. Nesse caso copia de novo sem preservar nada.
+# A copia e atomica: grava num temporario na pasta de destino e renomeia,
+# para ninguem ler um arquivo pela metade do outro lado.
+copiar() {
+  local tmp_destino
+  tmp_destino="$(dirname "$2")/.dsh-tmp-$(basename "$2").$$.$RANDOM"
+  if cp -p "$1" "$tmp_destino" 2>/dev/null || cp "$1" "$tmp_destino" 2>/dev/null; then
+    if mv "$tmp_destino" "$2" 2>/dev/null; then return 0; fi
+  fi
+  rm -f "$tmp_destino" 2>/dev/null
+  return 1
+}
+
+# Lista os arquivos de uma pasta: para cada arquivo grava quatro campos separados
+# por NUL (caminho relativo, tamanho, data de modificacao e data de mudanca).
+# Pula o recibo de status e a pasta da lixeira, que nao participam da ponte.
+listar() {
+  local raiz="$1" saida="$2"
+  : > "$saida"
+  [ -d "$raiz" ] || return 0
+  find "$raiz" -mindepth 1 \
+    \( -path "$LIXEIRA_DST" -o -name 'PONTE-STATUS.txt' -o -name '.dsh-tmp-*' \) -prune -o \
+    -type f -printf '%P\0%s\0%T@\0%C@\0' 2>/dev/null > "$saida"
+}
+
+# Lista so as pastas de comando (rodada quente). O caminho relativo sai completo
+# porque o find parte de dentro da raiz e imprime %p a partir dela.
+listar_quente() {
+  local raiz="$1" saida="$2" d
+  : > "$saida"
+  [ -d "$raiz" ] || return 0
+  for d in "${HOT_DIRS[@]}"; do
+    [ -d "$raiz/$d" ] || continue
+    ( cd "$raiz" && find "$d" -mindepth 1 \
+        \( -name '.dsh-tmp-*' \) -prune -o \
+        -type f -printf '%p\0%s\0%T@\0%C@\0' ) >> "$saida" 2>/dev/null
+  done
+}
+
+eh_quente() {
+  case "$1" in
+    comandos/*|cancelar/*|resultados/*|executados/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Move a copia apagada para a lixeira, preservando o caminho e a data.
+guardar_na_lixeira() {
+  local arquivo="$1" raiz="$2" lixeira="$3" rotulo="$4"
+  local rel destino
+  rel="${arquivo#"$raiz"/}"
+  destino="$lixeira/$(date '+%Y-%m-%d_%H%M%S')/$rel"
+  mkdir -p "$(dirname "$destino")" 2>/dev/null
+  if mv "$arquivo" "$destino" 2>/dev/null; then
+    echo "[sync] apagado $rel (guardado em $lixeira)"
+  elif cp -p "$arquivo" "$destino" 2>/dev/null && rm -f "$arquivo" 2>/dev/null; then
+    echo "[sync] apagado $rel (guardado em $lixeira)"
+  else
+    echo "[sync] falhou ao guardar $rel na lixeira; arquivo mantido" >&2
+  fi
+}
+
+# Remove pastas que ficaram vazias depois dos apagamentos.
+limpar_pastas_vazias() {
+  local raiz="$1"
+  [ -d "$raiz" ] || return 0
+  find "$raiz" -mindepth 1 -type d -empty -not -path "$LIXEIRA_DST*" -delete 2>/dev/null
+}
+
+rodada() {
+  local modo="${1:-completa}"
+  local lista_src="$ESTADO/l-src" lista_dst="$ESTADO/l-dst"
+  declare -gA em_src=() em_dst=() conhecido=()
+  declare -A tam_src=() mod_src=() tam_dst=() mod_dst=()
+  local rel tam mt ct p
+
+  if [ "$modo" = quente ]; then
+    listar_quente "$SRC" "$lista_src"
+    listar_quente "$DST" "$lista_dst"
+  else
+    listar "$SRC" "$lista_src"
+    listar "$DST" "$lista_dst"
+  fi
+
+  while IFS= read -r -d '' rel && IFS= read -r -d '' tam && IFS= read -r -d '' mt && IFS= read -r -d '' ct; do
+    em_src["$rel"]=1
+    tam_src["$rel"]="$tam"
+    mod_src["$rel"]="$mt|$ct"
+  done < "$lista_src"
+  while IFS= read -r -d '' rel && IFS= read -r -d '' tam && IFS= read -r -d '' mt && IFS= read -r -d '' ct; do
+    em_dst["$rel"]=1
+    tam_dst["$rel"]="$tam"
+    mod_dst["$rel"]="$mt|$ct"
+  done < "$lista_dst"
+
+  # Estado anterior: caminhos que estavam dos dois lados na ultima rodada.
+  if [ -f "$ARQUIVO_ESTADO" ]; then
+    while IFS= read -r -d '' p; do conhecido["$p"]=1; done < "$ARQUIVO_ESTADO"
+  fi
+
+  # ---- 1. apagamentos ----
+  local apagar_src=() apagar_dst=()
+  if [ "$APAGAR" = "1" ] && [ "${#conhecido[@]}" -gt 0 ]; then
+    for p in "${!conhecido[@]}"; do
+      if [ "$modo" = quente ] && ! eh_quente "$p"; then continue; fi
+      if [ -n "${em_src[$p]:-}" ] && [ -z "${em_dst[$p]:-}" ]; then
+        apagar_src+=("$p")   # sumiu no Windows: apaga no DSH
+      elif [ -z "${em_src[$p]:-}" ] && [ -n "${em_dst[$p]:-}" ]; then
+        apagar_dst+=("$p")   # sumiu no DSH: apaga no Windows
+      fi
+    done
+  fi
+
+  # Trava de apagao em massa: apagar tudo de uma vez costuma ser falha de
+  # montagem (a pasta do Windows aparece vazia) e nao um pedido seu.
+  # A regra e proporcional e independente do tamanho da pasta:
+  #   - apagar a pasta inteira: barra sempre que houver mais de um arquivo;
+  #   - apagar de uma vez um quinto ou mais, com pelo menos 20 arquivos: barra.
+  # Assim apagar 10 arquivos de uma pasta de 500 continua passando, e perder
+  # a pasta inteira nunca passa.
+  local total="${#conhecido[@]}"
+  if [ "$modo" = quente ]; then
+    total=0
+    for p in "${!conhecido[@]}"; do
+      if eh_quente "$p"; then total=$((total + 1)); fi
+    done
+  fi
+  desconfiar() {
+    local quantos="$1"
+    [ "$FORCAR" = "1" ] && return 1
+    [ "$quantos" -eq 0 ] && return 1
+    [ "$quantos" -ge "$total" ] && [ "$total" -gt 1 ] && return 0
+    [ "$quantos" -ge "$LIMITE_APAGAO" ] && [ $((quantos * 5)) -ge "$total" ] && return 0
+    return 1
+  }
+
+  if desconfiar "${#apagar_src[@]}"; then
+    echo "[sync] ATENCAO: ${#apagar_src[@]} de $total arquivos iriam sumir do DSH; rodei sem apagar nada nesse sentido. Se for proposital, reinicie com DSH_SYNC_FORCE=1." >&2
+    apagar_src=()
+  fi
+  if desconfiar "${#apagar_dst[@]}"; then
+    echo "[sync] ATENCAO: ${#apagar_dst[@]} de $total arquivos iriam sumir do Windows; rodei sem apagar nada nesse sentido. Se for proposital, reinicie com DSH_SYNC_FORCE=1." >&2
+    apagar_dst=()
+  fi
+
+  for p in "${apagar_src[@]}"; do
+    guardar_na_lixeira "$SRC/$p" "$SRC" "$LIXEIRA_SRC" "dsh"
+    unset "em_src[$p]"
+  done
+  for p in "${apagar_dst[@]}"; do
+    guardar_na_lixeira "$DST/$p" "$DST" "$LIXEIRA_DST" "windows"
+    unset "em_dst[$p]"
+  done
+
+  if [ "$modo" = quente ]; then
+    local d_quente
+    if [ "${#apagar_src[@]}" -gt 0 ]; then
+      for d_quente in "${HOT_DIRS[@]}"; do find "$SRC/$d_quente" -mindepth 1 -type d -empty -delete 2>/dev/null; done
+    fi
+    if [ "${#apagar_dst[@]}" -gt 0 ]; then
+      for d_quente in "${HOT_DIRS[@]}"; do find "$DST/$d_quente" -mindepth 1 -type d -empty -delete 2>/dev/null; done
+    fi
+  else
+    if [ "${#apagar_src[@]}" -gt 0 ]; then limpar_pastas_vazias "$SRC"; fi
+    if [ "${#apagar_dst[@]}" -gt 0 ]; then limpar_pastas_vazias "$DST"; fi
+  fi
+
+  # ---- 2. copias ----
+  for rel in "${!em_src[@]}"; do
+    [ -n "${em_dst[$rel]:-}" ] && continue
+    mkdir -p "$(dirname "$DST/$rel")" 2>/dev/null
+    if copiar "$SRC/$rel" "$DST/$rel"; then
+      em_dst["$rel"]=1
+      echo "[sync] saida   $rel"
+    else
+      echo "[sync] falhou ao copiar $rel para o Windows" >&2
+    fi
+  done
+
+  for rel in "${!em_dst[@]}"; do
+    [ -n "${em_src[$rel]:-}" ] && continue
+    mkdir -p "$(dirname "$SRC/$rel")" 2>/dev/null
+    if copiar "$DST/$rel" "$SRC/$rel"; then
+      em_src["$rel"]=1
+      echo "[sync] entrada $rel"
+    else
+      echo "[sync] falhou ao copiar $rel para o DSH" >&2
+    fi
+  done
+
+  # ---- 3. avisos de arquivos que existem dos dois lados com conteudo diferente ----
+  # Cada arquivo compartilhado ganha uma assinatura (tamanho e datas dos dois lados).
+  # O conteudo so e comparado quando a assinatura muda desde a rodada anterior;
+  # assim um arquivo parado nao e relido a cada 5 segundos.
+  declare -A cache_sig=() cache_igual=()
+  local assinatura igual chave
+  if [ -f "$ARQUIVO_IGUAIS" ]; then
+    while IFS= read -r -d '' rel && IFS= read -r -d '' assinatura && IFS= read -r -d '' igual; do
+      cache_sig["$rel"]="$assinatura"
+      cache_igual["$rel"]="$igual"
+    done < "$ARQUIVO_IGUAIS"
+  fi
+  if [ "$modo" = quente ]; then
+    for rel in "${!cache_igual[@]}"; do
+      if ! eh_quente "$rel"; then
+        printf '%s\0%s\0%s\0' "$rel" "${cache_sig[$rel]:-}" "${cache_igual[$rel]}" >> "$ARQUIVO_IGUAIS.novo"
+      fi
+    done
+  fi
+  [ "$modo" = quente ] || : > "$ARQUIVO_IGUAIS.novo"
+  for rel in "${!em_src[@]}"; do
+    [ -n "${em_dst[$rel]:-}" ] || continue
+    [ -f "$SRC/$rel" ] && [ -f "$DST/$rel" ] || continue
+    assinatura="${tam_src[$rel]:-}|${tam_dst[$rel]:-}|${mod_src[$rel]:-}|${mod_dst[$rel]:-}"
+    igual="${cache_igual[$rel]:-}"
+    if [ -z "$igual" ] || [ "${cache_sig[$rel]:-}" != "$assinatura" ]; then
+      if cmp -s "$SRC/$rel" "$DST/$rel"; then
+        igual=1
+      else
+        igual=0
+        chave="conflito|$rel|$(stat -c '%s' "$SRC/$rel" 2>/dev/null)|$(stat -c '%s' "$DST/$rel" 2>/dev/null)"
+        if precisa_avisar "$chave"; then
+          echo "[sync] $rel existe dos dois lados com conteudo diferente; mantive as duas copias."
+        fi
+      fi
+    fi
+    printf '%s\0%s\0%s\0' "$rel" "$assinatura" "$igual" >> "$ARQUIVO_IGUAIS.novo"
+  done
+  mv "$ARQUIVO_IGUAIS.novo" "$ARQUIVO_IGUAIS" 2>/dev/null || true
+
+  # ---- 4. grava o estado: o que existe dos dois lados agora ----
+  : > "$ARQUIVO_ESTADO.novo"
+  if [ "$modo" = quente ] && [ -f "$ARQUIVO_ESTADO" ]; then
+    declare -A anterior=()
+    while IFS= read -r -d '' p; do anterior["$p"]=1; done < "$ARQUIVO_ESTADO"
+    for p in "${!anterior[@]}"; do
+      if ! eh_quente "$p"; then printf '%s\0' "$p" >> "$ARQUIVO_ESTADO.novo"; fi
+    done
+  fi
+  for rel in "${!em_src[@]}"; do
+    [ -n "${em_dst[$rel]:-}" ] && printf '%s\0' "$rel" >> "$ARQUIVO_ESTADO.novo"
+  done
+  mv "$ARQUIVO_ESTADO.novo" "$ARQUIVO_ESTADO" 2>/dev/null || true
+}
+
+ultimo_status=0
+ciclos_completa=$(awk -v e="$EVERY" -v h="$HOT_EVERY" 'BEGIN{c=int(e/h+0.5); if(c<1)c=1; print c}')
+iteracao=0
+while true; do
+  iteracao=$((iteracao + 1))
+  if [ "$UMA_VEZ" = 1 ] || [ $(((iteracao - 1) % ciclos_completa)) -eq 0 ]; then
+    rodada completa
+  else
+    rodada quente
+  fi
+
+  # Recibo para voce ver, no proprio Windows, que a ponte esta viva.
+  agora="$(date +%s)"
+  if [ $((agora - ultimo_status)) -ge 60 ]; then
+    printf 'Ponte ativa.\nUltima verificacao: %s (horario de Brasilia)\nPasta do DSH: %s\nApagamentos: %s\n' \
+      "$(date '+%F %T')" "$SRC" \
+      "$([ "$APAGAR" = "1" ] && echo 'refletidos, com copia na pasta _apagados' || echo 'desligados')" \
+      > "$STATUS" 2>/dev/null
+    ultimo_status=$agora
+  fi
+
+  [ "$UMA_VEZ" = "1" ] && break
+  sleep "$HOT_EVERY"
+done

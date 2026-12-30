@@ -1,0 +1,198 @@
+#!/usr/bin/env node
+// Uso: win-ssh <script.ps1> [timeout_segundos]
+//      win-ssh --cancel <id> [cancelar|timeout]
+// Executa um script PowerShell no Windows por SSH direto, com saida ao vivo.
+// Codigos: 0 sucesso do script, 2 uso errado, 126 bloqueado, 124 tempo esgotado,
+//          130 cancelado, 255 falha de conexao SSH, demais = codigo do script.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, spawnSync } = require('child_process');
+
+const CONFIG_PATH = process.env.DSH_WIN_CONFIG || '/root/.config/dsh-win/ponte.json';
+let fileCfg = {};
+try { fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch {}
+const HOST = process.env.DSH_WIN_HOST || fileCfg.host || '';
+const PORT = String(process.env.DSH_WIN_PORT || fileCfg.port || '2222');
+const USER = process.env.DSH_WIN_USER || fileCfg.user || '';
+const KEY = process.env.DSH_WIN_KEY || fileCfg.key || '';
+const REMOTE_BASE = String(process.env.DSH_WIN_BASE || fileCfg.remoteBase || 'C:/Users/<seu-usuario>/DSH-trabalho').replace(/\\/g, '/');
+const REMOTE_WIN = REMOTE_BASE.replace(/\//g, '\\');
+const DEST = USER && HOST ? `${USER}@${HOST}` : '';
+
+const BLOQUEIOS = [
+  /\bFormat-Volume\b/i,
+  /\bClear-Disk\b/i,
+  /\bInitialize-Disk\b/i,
+  /\bRemove-Partition\b/i,
+  /\bdiskpart\b/i,
+  /\bvssadmin\s+delete\s+shadows\b/i,
+  /\bwevtutil\s+cl\b/i,
+  /\bClear-EventLog\b/i,
+  /\bStop-Computer\b/i,
+  /\bRestart-Computer\b/i,
+  /\bshutdown\s+[-/][a-z]/i,
+  /\bSet-MpPreference\b.*\bDisable/i,
+  /\bAdd-MpPreference\b.*\bExclusion/i,
+  /\bRemove-LocalUser\b/i,
+  /\bnet\s+user\s+\S+\s+\/delete\b/i,
+];
+
+const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new'];
+if (KEY) SSH_OPTS.push('-i', KEY);
+const sshBase = ['-p', PORT, ...SSH_OPTS];
+const scpBase = ['-P', PORT, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new'];
+if (KEY) scpBase.push('-i', KEY);
+
+function uso() {
+  console.error('uso: win-ssh <script.ps1> [timeout_segundos]');
+  console.error('     win-ssh --cancel <id> [cancelar|timeout]');
+  process.exit(2);
+}
+
+function configOk() {
+  if (!HOST || !USER || !DEST || HOST === 'SEU-IP-TAILSCALE') {
+    console.error(`FALHOU: configuracao SSH incompleta em ${CONFIG_PATH} (host/user).`);
+    process.exit(2);
+  }
+}
+
+function cancelarSync(id, motivo) {
+  return spawnSync('ssh', [...sshBase, DEST,
+    'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', `${REMOTE_WIN}\\cancelar.ps1`, '-Id', id, '-Motivo', motivo],
+    { encoding: 'utf8', timeout: 20000 });
+}
+
+function modoCancelar(argv) {
+  const id = argv[3];
+  const motivo = argv[4] || 'cancelar';
+  if (!id || !/^[0-9a-f]{12}$/.test(id)) uso();
+  if (motivo !== 'cancelar' && motivo !== 'timeout') uso();
+  configOk();
+  const r = cancelarSync(id, motivo);
+  if (r.error) {
+    if (r.error.code === 'ETIMEDOUT') { console.error('FALHOU: tempo esgotado ao cancelar por SSH.'); process.exit(1); }
+    console.error(`FALHOU: nao consegui cancelar por SSH (${r.error.message}).`);
+    process.exit(255);
+  }
+  if (r.status === 255) {
+    console.error('FALHOU: nao consegui falar com o Windows por SSH ao cancelar.');
+    process.exit(255);
+  }
+  if (r.status === 0) console.log(`cancelamento entregue para ${id}`);
+  else if (r.status === 3) console.error(`comando ${id} nao esta rodando`);
+  else console.error(`cancelamento de ${id} falhou com codigo ${r.status}`);
+  process.exit(r.status === null ? 1 : r.status);
+}
+
+const args = process.argv;
+if (args[2] === '--ajuda' || args[2] === '-h' || args[2] === '--help') {
+  console.log('uso: win-ssh <script.ps1> [timeout_segundos]');
+  console.log('     win-ssh --cancel <id> [cancelar|timeout]');
+  process.exit(0);
+}
+if (args[2] === '--cancel') modoCancelar(args);
+
+const scriptPath = args[2];
+if (!scriptPath) uso();
+const timeout = Number(args[3] || 600);
+if (!Number.isInteger(timeout) || timeout <= 0) {
+  console.error('timeout deve ser um numero inteiro de segundos maior que zero.');
+  process.exit(2);
+}
+if (!fs.existsSync(scriptPath)) {
+  console.error(`nao encontrei ${scriptPath}`);
+  process.exit(2);
+}
+configOk();
+
+const body = fs.readFileSync(scriptPath, 'utf8');
+for (const re of BLOQUEIOS) {
+  if (re.test(body)) {
+    console.error(`BLOQUEADO pela lista de comandos destrutivos (${re}). Reformule sem esse trecho ou peca autorizacao ao dono deste computador.`);
+    process.exit(126);
+  }
+}
+
+const id = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+console.error(`id: ${id}`);
+
+// Pasta de trabalho no Windows (bootstrap tambem garante, mas o scp precisa dela antes).
+const prep = spawnSync('ssh', [...sshBase, DEST,
+  'cmd', '/c', `mkdir ${REMOTE_WIN}\\jobs 2>nul & echo PASTAS_OK`],
+  { encoding: 'utf8', timeout: 15000 });
+if (prep.error || prep.status === 255) {
+  console.error('FALHOU: nao consegui falar com o Windows por SSH. Confira host, porta, chave e se o SSH de reserva esta ligado.');
+  process.exit(255);
+}
+if (prep.status !== 0) {
+  console.error(`FALHOU: nao consegui preparar a pasta de trabalho no Windows (codigo ${prep.status}).`);
+  process.exit(255);
+}
+
+const remotoScript = `${REMOTE_BASE}/jobs/${id}.ps1`;
+// O PowerShell 5.1 le .ps1 sem BOM como ANSI, o que altera acentos. Sobe uma
+// copia temporaria com BOM UTF-8 para o texto chegar inteiro ao Windows.
+const comBom = body.startsWith('\uFEFF') ? body : `\uFEFF${body}`;
+const tmpScript = path.join(os.tmpdir(), `win-ssh-${id}.ps1`);
+fs.writeFileSync(tmpScript, comBom, 'utf8');
+let envio;
+try {
+  envio = spawnSync('scp', [...scpBase, tmpScript, `${DEST}:${remotoScript}`],
+    { encoding: 'utf8', timeout: 120000 });
+} finally {
+  try { fs.unlinkSync(tmpScript); } catch {}
+}
+if (envio.error || envio.status !== 0) {
+  const detalhe = String(envio.stderr || (envio.error ? envio.error.message : '')).trim().slice(-500);
+  console.error(`FALHOU: envio do script para o Windows falhou (codigo ${envio.status}). ${detalhe}`);
+  process.exit(envio.status === 255 ? 255 : 1);
+}
+
+console.error(`comando ${id} enviado; aguardando resultado...`);
+const filho = spawn('ssh', [...sshBase, DEST,
+  'powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+  '-File', `${REMOTE_WIN}\\bootstrap.ps1`, '-Id', id, '-Timeout', String(timeout)],
+  { stdio: ['ignore', 'pipe', 'pipe'] });
+
+let timedOut = false;
+let signalled = false;
+let cancelEnviado = false;
+function enviarCancelamento(motivo) {
+  if (cancelEnviado) return;
+  cancelEnviado = true;
+  try { cancelarSync(id, motivo); } catch {}
+}
+const timer = setTimeout(() => {
+  timedOut = true;
+  console.error(`tempo de ${timeout}s esgotado; cancelando ${id}...`);
+  enviarCancelamento('timeout');
+}, (timeout + 5) * 1000);
+
+function aoSinal() {
+  if (signalled) return;
+  signalled = true;
+  console.error(`sinal recebido; cancelando ${id}...`);
+  enviarCancelamento('cancelar');
+  try { filho.kill('SIGKILL'); } catch {}
+  setTimeout(() => process.exit(130), 3000).unref();
+}
+process.on('SIGINT', aoSinal);
+process.on('SIGTERM', aoSinal);
+
+filho.stdout.on('data', (d) => process.stdout.write(d));
+filho.stderr.on('data', (d) => process.stderr.write(d));
+filho.on('error', (err) => {
+  clearTimeout(timer);
+  console.error(`FALHOU: nao consegui falar com o Windows por SSH (${err.message}).`);
+  process.exit(255);
+});
+filho.on('close', (code) => {
+  clearTimeout(timer);
+  if (signalled) process.exit(130);
+  if (timedOut) process.exit(124);
+  if (code === null) process.exit(1);
+  process.exit(code);
+});
